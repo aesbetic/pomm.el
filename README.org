@@ -49,6 +49,24 @@ The state of the timer can be reset with "R" or =M-x pomm-reset=.
 "u" updates the transient buffer. The update is manual because I didn't figure out how to automate this, and I think this is not /really/ necessary.
 
 With "r" or =M-x pomm-set-context= you can set the current "context", that is some description of the task you are currently working on. This description will show up in history and in the CSV file. Also, =M-x pomm-start-with-context= will prompt for the context and then start the timer.
+*** Manual transitions between work and short breaks
+To keep counting the current period until you are ready to switch, enable manual handoffs and audio.
+
+#+begin_src emacs-lisp
+(setq pomm-manual-handoff t
+      pomm-audio-enabled t)
+#+end_src
+
+At zero, Pomm plays the next period's sound once and shows overtime with a plus sign.
+Work ending plays the =short-break= sound.  A short break ending plays the =work= sound.
+Choose the files with =pomm-audio-files=.  With audio disabled, the handoff is silent.
+Open =M-x pomm= and press =n= for *Start break* or *Resume work*.
+If the menu was already open, press =u= to refresh it on older versions of Transient.
+Pause with =p= and continue with =s= as usual.  The pending action survives pauses and Emacs restarts.
+
+History and CSV use the time you press =n= as the boundary, so the outgoing period includes overtime and excludes pauses.  The Org clock hook runs at the switch.  This option takes precedence over =pomm-ask-before-work= after short breaks.  Long breaks and Third Time keep their existing behavior.
+
+The first work period still plays its sound when started.  Confirming a handoff or resuming a paused work period or short break does not replay the sound.  Manual handoffs and the initial work period send no desktop notifications.
 ** Third Time
 Run =M-x pomm-third-time= to open the transient buffer for the Third Time technique.
 

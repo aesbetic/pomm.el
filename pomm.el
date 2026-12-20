@@ -94,6 +94,15 @@
   :group 'pomm
   :type 'boolean)
 
+(defcustom pomm-manual-handoff nil
+  "Wait for confirmation between work and short breaks.
+At expiry, play the next period's sound once if `pomm-audio-enabled'
+is non-nil and count overtime until you press n in `pomm'.  This
+supersedes `pomm-ask-before-work' after short breaks.
+Long breaks and Third Time are unaffected."
+  :group 'pomm
+  :type 'boolean)
+
 (defcustom pomm-reset-context-on-iteration-end t
   "Whether to reset the context when the iteration ends."
   :group 'pomm
@@ -236,6 +245,7 @@ This is an alist with the following keys:
 - start-time: start timestamp
 - effective-start-time: start timestamp, corrected for pauses
 - iteration: number of the current Pomodoro iteration
+- pending: next kind if waiting for a manual handoff
 
 History is a list of alists with the following keys:
 - kind: same as in current
@@ -310,6 +320,24 @@ start of the timer."
                (> (alist-get 'start-time item) cleanup-timestamp))
              (alist-get 'history pomm--state))))))
 
+(defvar pomm--csv-time nil
+  "Timestamp of the event being logged, before running status hooks.")
+
+(defvar pomm--suppress-period-sound nil
+  "Non-nil when a status change should not replay a period's sound.")
+
+(defun pomm--run-status-hooks (&optional event)
+  "Run status hooks with the recorded time for manual transitions.
+EVENT is `handoff' for a confirmation or `resume' after a pause."
+  (let* ((current (alist-get 'current pomm--state))
+         (manual (or pomm-manual-handoff (alist-get 'pending current)
+                     (eq event 'handoff)))
+         (pomm--csv-time (and manual (alist-get 'last-changed-time pomm--state)))
+         (pomm--suppress-period-sound
+          (and manual (memq event '(handoff resume))
+               (not (eq (alist-get 'kind current) 'long-break)))))
+    (run-hooks 'pomm-on-status-changed-hook)))
+
 (defun pomm--maybe-save-csv ()
   "Write down the current state of the time to csv history.
 
@@ -321,7 +349,8 @@ variable doesn't exist, function does nothing."
         (insert "timestamp,status,period,iteration,context\n")))
     (write-region
      (format "%s,%s,%s,%d,%s\n"
-             (format-time-string pomm-csv-history-file-timestamp-format)
+             (format-time-string pomm-csv-history-file-timestamp-format
+                                 pomm--csv-time)
              (symbol-name (alist-get 'status pomm--state))
              (symbol-name (alist-get 'kind (alist-get 'current pomm--state)))
              (or (alist-get 'iteration (alist-get 'current pomm--state)) 0)
@@ -357,7 +386,8 @@ which can be played by `pomm-audio-player-executable'."
   (cond
    ((eq (alist-get 'status pomm--state) 'stopped)
     (pomm--maybe-play-sound 'stop))
-   ((eq (alist-get 'status pomm--state) 'running)
+   ((and (eq (alist-get 'status pomm--state) 'running)
+         (not pomm--suppress-period-sound))
     (pomm--maybe-play-sound
      (alist-get 'kind (alist-get 'current pomm--state))))))
 
@@ -374,19 +404,21 @@ KIND is the same as in `pomm--state'"
 
 (defun pomm--new-iteration ()
   "Start a new iteration of the Pomodoro timer."
-  (setf (alist-get 'current pomm--state)
-        `((kind . work)
-          (start-time . ,(time-convert nil 'integer))
-          (effective-start-time . ,(time-convert nil 'integer))
-          ;; Maximum iteration in history + 1 or 0
-          (iteration . ,(1+ (seq-max
-                             (cons 0
-                                   (mapcar
-                                    (lambda (h) (alist-get 'iteration h))
-                                    (alist-get 'history pomm--state)))))))
-        (alist-get 'last-changed-time pomm--state) (time-convert nil 'integer)
-        (alist-get 'status pomm--state) 'running)
-  (pomm--dispatch-notification 'work))
+  (let ((now (time-convert nil 'integer)))
+    (setf (alist-get 'current pomm--state)
+          `((kind . work)
+            (start-time . ,now)
+            (effective-start-time . ,now)
+            ;; Maximum iteration in history + 1 or 0
+            (iteration . ,(1+ (seq-max
+                               (cons 0
+                                     (mapcar
+                                      (lambda (h) (alist-get 'iteration h))
+                                      (alist-get 'history pomm--state)))))))
+          (alist-get 'last-changed-time pomm--state) now
+          (alist-get 'status pomm--state) 'running))
+  (unless pomm-manual-handoff
+    (pomm--dispatch-notification 'work)))
 
 (defun pomm--get-kind-length (kind)
   "Get the length of a period of type KIND in seconds."
@@ -397,24 +429,22 @@ KIND is the same as in `pomm--state'"
        ('work pomm-work-period)
        (_ 0))))
 
-(defun pomm--need-switch-p ()
-  "Check if it is necessary to switch a period.
-
-The condition is: (effective-start-time + length) < now."
-  (< (+ (alist-get 'effective-start-time (alist-get 'current pomm--state))
-        (pomm--get-kind-length
-         (alist-get 'kind (alist-get 'current pomm--state))))
-     (time-convert nil 'integer)))
-
-(defun pomm--store-current-to-history ()
-  "Store the current pomodoro period to the history list."
-  (let* ((current-kind (alist-get 'kind (alist-get 'current pomm--state)))
-         (current-iteration (alist-get 'iteration (alist-get 'current pomm--state)))
-         (start-time (alist-get 'start-time (alist-get 'current pomm--state)))
-         (end-time (time-convert nil 'integer))
-         (paused-time (- end-time
-                         start-time
-                         (pomm--get-kind-length current-kind)))
+(defun pomm--store-current-to-history (&optional ended-at)
+  "Store the current period in history, ending at ENDED-AT or now."
+  (let* ((current (alist-get 'current pomm--state))
+         (current-kind (alist-get 'kind current))
+         (current-iteration (alist-get 'iteration current))
+         (start-time (alist-get 'start-time current))
+         (end-time (or ended-at (time-convert nil 'integer)))
+         ;; A pending period can exceed its target.  Only subtract pauses,
+         ;; including an unfinished one if the user stops while paused.
+         (paused-time
+          (if (alist-get 'pending current)
+              (+ (- (alist-get 'effective-start-time current) start-time)
+                 (if (eq (alist-get 'status pomm--state) 'paused)
+                     (- end-time (alist-get 'last-changed-time pomm--state))
+                   0))
+            (- end-time start-time (pomm--get-kind-length current-kind))))
          (context (alist-get 'context pomm--state)))
     (push `((kind . ,current-kind)
             (iteration . ,current-iteration)
@@ -424,50 +454,92 @@ The condition is: (effective-start-time + length) < now."
             (context . ,context))
           (alist-get 'history pomm--state))))
 
-(defun pomm--switch-to-next ()
-  "Switch to the next period."
-  (let* ((current-kind (alist-get 'kind (alist-get 'current pomm--state)))
-         (current-iteration (alist-get 'iteration (alist-get 'current pomm--state)))
-         ;; Number of work periods in the current iteration
-         (work-periods (+ (seq-count
-                           (lambda (item)
-                             (and (= (alist-get 'iteration item) current-iteration)
-                                  (eq 'work (alist-get 'kind item))))
-                           (alist-get 'history pomm--state))
-                          (if (eq current-kind 'work) 1 0)))
-         (next-kind (cond
-                     ((and (eq current-kind 'work)
-                           (>= work-periods pomm-number-of-periods))
-                      'long-break)
-                     ((and (eq current-kind 'work)
-                           (< work-periods pomm-number-of-periods))
-                      'short-break)
-                     (t 'work)))
-         (next-iteration (if (eq current-kind 'long-break)
-                             (+ current-iteration 1)
-                           current-iteration)))
-    (pomm--store-current-to-history)
+(defun pomm--next-kind ()
+  "Return the next kind of period without ending the current one."
+  (let* ((current (alist-get 'current pomm--state))
+         (iteration (alist-get 'iteration current)))
+    (cond
+     ((not (eq (alist-get 'kind current) 'work)) 'work)
+     ((>= (1+ (seq-count
+               (lambda (item)
+                 (and (= (alist-get 'iteration item) iteration)
+                      (eq 'work (alist-get 'kind item))))
+               (alist-get 'history pomm--state)))
+          pomm-number-of-periods)
+      'long-break)
+     (t 'short-break))))
+
+(defun pomm--switch-to-next (next-kind &optional confirmed-at)
+  "Switch to NEXT-KIND, optionally at manual confirmation time CONFIRMED-AT."
+  (let* ((current (alist-get 'current pomm--state))
+         (iteration (alist-get 'iteration current))
+         (next-iteration (if (eq (alist-get 'kind current) 'long-break)
+                             (1+ iteration)
+                           iteration)))
+    (pomm--store-current-to-history confirmed-at)
     (if (or
          (and (eq next-kind 'long-break)
               pomm-ask-before-long-break
               (not (y-or-n-p "Start a long break (y) or end the pomodoros (n)? ")))
          (and (eq next-kind 'work)
+              (not confirmed-at)
               pomm-ask-before-work
               (not (y-or-n-p "Start a pomodoro (y) or end the pomodoros (n)? "))))
         (progn
           (setf (alist-get 'current pomm--state) nil)
           (setf (alist-get 'status pomm--state) 'stopped))
-      (progn
+      (let ((start (or confirmed-at (time-convert nil 'integer))))
         (setf (alist-get 'current pomm--state)
               `((kind . ,next-kind)
-                (start-time . ,(time-convert nil 'integer))
-                (effective-start-time . ,(time-convert nil 'integer))
+                (start-time . ,start)
+                (effective-start-time . ,start)
                 (iteration . ,next-iteration)))
-        (pomm--dispatch-notification next-kind)))
+        (if confirmed-at
+            (setf (alist-get 'last-changed-time pomm--state) start)
+          (pomm--dispatch-notification next-kind))))
     (pomm--save-state)
-    (run-hooks 'pomm-on-status-changed-hook)
+    (if confirmed-at
+        (pomm--run-status-hooks 'handoff)
+      (run-hooks 'pomm-on-status-changed-hook))
     (when (and (eq next-kind 'long-break) pomm-reset-context-on-iteration-end)
       (setf (alist-get 'context pomm--state) nil))))
+
+(defun pomm--pending-handoff ()
+  "Return the pending next kind when the timer is running."
+  (and (eq (alist-get 'status pomm--state) 'running)
+       (alist-get 'pending (alist-get 'current pomm--state))))
+
+(defun pomm-confirm-handoff ()
+  "Start the pending break or work period now."
+  (interactive)
+  (let ((next-kind (pomm--pending-handoff)))
+    (unless next-kind
+      (user-error "No pending transition on a running timer"))
+    (pomm--switch-to-next next-kind (time-convert nil 'integer))))
+
+(defun pomm--await-handoff (next-kind)
+  "Mark NEXT-KIND pending without running status hooks for CSV or Org."
+  (setf (alist-get 'pending (alist-get 'current pomm--state)) next-kind)
+  (pomm--save-state)
+  (pomm--maybe-play-sound next-kind)
+  ;; Refresh both the visible action and its key binding at expiry.
+  (when (and (fboundp 'transient-active-prefix)
+             (transient-active-prefix 'pomm-transient))
+    (transient--refresh-transient)))
+
+(defun pomm--check-expiry ()
+  "Handle expiry once, keeping a pending period active until confirmed."
+  (let ((current (alist-get 'current pomm--state))
+        (remaining (pomm--get-time-remaning)))
+    (when (and (<= remaining 0) (not (alist-get 'pending current)))
+      (let ((next-kind (pomm--next-kind)))
+        (cond
+         ((and pomm-manual-handoff
+               (not (eq (alist-get 'kind current) 'long-break))
+               (not (eq next-kind 'long-break)))
+          (pomm--await-handoff next-kind))
+         ;; Preserve the strict deadline for automatic switches.
+         ((< remaining 0) (pomm--switch-to-next next-kind)))))))
 
 (defun pomm--on-tick ()
   "A function to execute on each timer tick."
@@ -478,8 +550,7 @@ The condition is: (effective-start-time + length) < now."
     ('paused nil)
     ('running
      (progn
-       (when (pomm--need-switch-p)
-         (pomm--switch-to-next))
+       (pomm--check-expiry)
        (run-hooks 'pomm-on-tick-hook)
        (when (eq (alist-get 'kind (alist-get 'current pomm--state)) 'work)
          (pomm--maybe-play-sound 'tick))))))
@@ -502,20 +573,27 @@ paused-time := now - last-changed-time"
            (alist-get 'last-changed-time pomm--state)))
      0)))
 
+(defun pomm--format-time-left ()
+  "Format the countdown or positive overtime for the current period."
+  (let ((remaining (pomm--get-time-remaning)))
+    (if (alist-get 'pending (alist-get 'current pomm--state))
+        (concat "+" (format-seconds pomm-remaining-time-format
+                                    (max 0 (- remaining))))
+      (format-seconds pomm-remaining-time-format remaining))))
+
 (defun pomm-format-mode-line ()
   "Format a string for the mode line."
   (let ((current-status (alist-get 'status pomm--state)))
     (if (or (eq current-status 'stopped) (not (alist-get 'current pomm--state)))
         ""
-      (let* ((current-kind (alist-get 'kind (alist-get 'current pomm--state)))
-             (time-remaining (pomm--get-time-remaning)))
+      (let ((current-kind (alist-get 'kind (alist-get 'current pomm--state))))
         (format "[%s] %s "
                 (concat
                  (symbol-name current-kind)
                  (if (eq current-status 'paused)
                      ":paused"
                    ""))
-                (format-seconds pomm-remaining-time-format time-remaining))))))
+                (pomm--format-time-left))))))
 
 (defun pomm-update-mode-line-string ()
   "Update the modeline string for the pomodoro timer.
@@ -589,16 +667,21 @@ This exists because I sometimes return to PC after a the break ends."
   (interactive)
   (unless pomm--state
     (pomm--init-state))
-  (cond
-   ((eq (alist-get 'status pomm--state) 'stopped) (pomm--new-iteration))
-   ((eq (alist-get 'status pomm--state) 'paused)
-    (setf (alist-get 'status pomm--state) 'running
-          (alist-get 'effective-start-time (alist-get 'current pomm--state))
-          (+ (alist-get 'effective-start-time (alist-get 'current pomm--state))
-             (- (time-convert nil 'integer) (alist-get 'last-changed-time pomm--state)))
-          (alist-get 'last-changed-time pomm--state) (time-convert nil 'integer)))
-   ((eq (alist-get 'status pomm--state) 'running) (message "The timer is running!")))
-  (run-hooks 'pomm-on-status-changed-hook)
+  (pcase (alist-get 'status pomm--state)
+    ('stopped
+     (pomm--new-iteration)
+     (pomm--run-status-hooks))
+    ('paused
+     (let ((now (time-convert nil 'integer)))
+       (cl-incf (alist-get 'effective-start-time (alist-get 'current pomm--state))
+                (- now (alist-get 'last-changed-time pomm--state)))
+       (setf (alist-get 'status pomm--state) 'running
+             (alist-get 'last-changed-time pomm--state) now))
+     (pomm--run-status-hooks 'resume))
+    ('running
+     (message "The timer is running!")
+     (unless (or pomm-manual-handoff (pomm--pending-handoff))
+       (run-hooks 'pomm-on-status-changed-hook))))
   (unless pomm--timer
     (setq pomm--timer (run-with-timer 0 1 'pomm--on-tick))))
 
@@ -620,11 +703,12 @@ This exists because I sometimes return to PC after a the break ends."
   (interactive)
   (if (eq (alist-get 'status pomm--state) 'stopped)
       (message "The timer is already stopped!")
-    (pomm--store-current-to-history)
-    (setf (alist-get 'status pomm--state) 'stopped
-          (alist-get 'current pomm--state) nil
-          (alist-get 'last-changed-time pomm--state) (time-convert nil 'integer))
-    (run-hooks 'pomm-on-status-changed-hook)
+    (let ((now (time-convert nil 'integer)))
+      (pomm--store-current-to-history now)
+      (setf (alist-get 'status pomm--state) 'stopped
+            (alist-get 'current pomm--state) nil
+            (alist-get 'last-changed-time pomm--state) now))
+    (pomm--run-status-hooks)
     (when pomm-reset-context-on-iteration-end
       (setf (alist-get 'context pomm--state) nil))))
 
@@ -635,7 +719,7 @@ This exists because I sometimes return to PC after a the break ends."
       (progn
         (setf (alist-get 'status pomm--state) 'paused
               (alist-get 'last-changed-time pomm--state) (time-convert nil 'integer))
-        (run-hooks 'pomm-on-status-changed-hook))
+        (pomm--run-status-hooks))
     (message "The timer is not running!")))
 
 ;;;; Transient
@@ -776,7 +860,9 @@ KIND is the same as in `pomm--state'"
          (propertize
           (format-time-string "%H:%M:%S" (seconds-to-time start-time))
           'face 'success)
-         ". Estimated end time: "
+         (if (alist-get 'pending (alist-get 'current pomm--state))
+             (format ". Overtime: %s. Target: " (pomm--format-time-left))
+           ". Estimated end time: ")
          (propertize
           (format-time-string "%H:%M:%S"
                               (seconds-to-time (+ effective-start-time kind-length)))
@@ -842,6 +928,7 @@ The class doesn't actually have any value, but this is necessary for transient."
   (interactive))
 
 (transient-define-prefix pomm-transient ()
+  :refresh-suffixes t
   ["Timer settings"
    (pomm--set-short-break-period)
    (pomm--set-long-break-period)
@@ -858,6 +945,13 @@ The class doesn't actually have any value, but this is necessary for transient."
    ("R" "Reset" pomm-reset :transient t)
    ("u" "Update" pomm--transient-update :transient t)
    ("q" "Quit" transient-quit-one)]
+  [:if pomm--pending-handoff
+   ("n" pomm-confirm-handoff
+    :description (lambda ()
+                   (if (eq (pomm--pending-handoff) 'work)
+                       "Resume work"
+                     "Start break"))
+    :transient t)]
   ["Status"
    (pomm--transient-current-suffix)]
   ["History"
@@ -878,7 +972,8 @@ The timer can have 3 states:
   \\='S' / `pomm-stop'.
 - Running.
   Can be paused with \\='p' / `pomm-pause' or stopped with \\='S' /
-  `pomm-stop'.
+  `pomm-stop'.  With `pomm-manual-handoff' enabled, press \\='n'
+  to confirm a pending switch between work and a short break.
 
 The timer supports setting \"context\", for example, a task on which
 you're working on.  It can be set with \\='-c' or `pomm-set-context'.
