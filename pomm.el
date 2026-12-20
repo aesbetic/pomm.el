@@ -330,13 +330,23 @@ start of the timer."
   "Run status hooks with the recorded time for manual transitions.
 EVENT is `handoff' for a confirmation or `resume' after a pause."
   (let* ((current (alist-get 'current pomm--state))
+         (kind (alist-get 'kind current))
          (manual (or pomm-manual-handoff (alist-get 'pending current)
                      (eq event 'handoff)))
          (pomm--csv-time (and manual (alist-get 'last-changed-time pomm--state)))
          (pomm--suppress-period-sound
           (and manual (memq event '(handoff resume))
-               (not (eq (alist-get 'kind current) 'long-break)))))
-    (run-hooks 'pomm-on-status-changed-hook)))
+               (not (eq kind 'long-break)))))
+    (run-hooks 'pomm-on-status-changed-hook)
+    (when (and manual (not (eq kind 'long-break)))
+      (let ((period (if (eq kind 'work) "Work" "Short break")))
+        (pcase (alist-get 'status pomm--state)
+          ('stopped (message "[Pomm] Timer stopped."))
+          ('paused (message "[Pomm] %s paused." period))
+          ('running
+           (if (or (eq event 'resume) (and (eq event 'handoff) (eq kind 'work)))
+               (message "[Pomm] %s resumed." period)
+             (message "[Pomm] %s started." period))))))))
 
 (defun pomm--maybe-save-csv ()
   "Write down the current state of the time to csv history.
@@ -525,7 +535,10 @@ KIND is the same as in `pomm--state'"
   ;; Refresh both the visible action and its key binding at expiry.
   (when (and (fboundp 'transient-active-prefix)
              (transient-active-prefix 'pomm-transient))
-    (transient--refresh-transient)))
+    (transient--refresh-transient))
+  (if (eq next-kind 'work)
+      (message "[Pomm] Short break is in overtime. Press n in M-x pomm to resume work.")
+    (message "[Pomm] Work is in overtime. Press n in M-x pomm to start a break.")))
 
 (defun pomm--check-expiry ()
   "Handle expiry once, keeping a pending period active until confirmed."

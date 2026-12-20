@@ -60,6 +60,7 @@ To keep counting the current period until you are ready to switch, enable manual
 At zero, Pomm plays the next period's sound once and shows overtime with a plus sign.
 Work ending plays the =short-break= sound.  A short break ending plays the =work= sound.
 Choose the files with =pomm-audio-files=.  With audio disabled, the handoff is silent.
+The echo area shows status changes and a one-time reminder when overtime begins.
 Open =M-x pomm= and press =n= for *Start break* or *Resume work*.
 If the menu was already open, press =u= to refresh it on older versions of Transient.
 Pause with =p= and continue with =s= as usual.  The pending action survives pauses and Emacs restarts.

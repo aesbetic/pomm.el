@@ -1,6 +1,7 @@
 ;;; pomm-test.el --- Tests for manual handoffs  -*- lexical-binding: t; -*-
 
 (require 'ert)
+(require 'ert-x)
 (require 'pomm)
 (require 'org-clock)
 
@@ -140,6 +141,35 @@
                      `((short-break ,(+ start 135) ,now 0)
                        (work ,start ,(+ start 135) 0)))))
         (execute-kbd-macro "q")))))
+
+(ert-deftest pomm-test-echo-status ()
+  (ert-with-message-capture output
+    (pomm-test--with-timer
+      (setq pomm-audio-enabled nil)
+      (pomm)
+      (unwind-protect
+          (progn
+            (execute-kbd-macro "ps")
+            (dotimes (_ 2)
+              (cl-incf now 60)
+              (pomm--on-tick)
+              (cl-incf now 10)
+              (pomm--on-tick)
+              (execute-kbd-macro "un"))
+            (execute-kbd-macro "S"))
+        (execute-kbd-macro "q"))
+      (should-not alerts))
+    (should
+     (equal (seq-filter (lambda (line) (string-prefix-p "[Pomm]" line))
+                        (split-string output "\n"))
+            '("[Pomm] Work started."
+              "[Pomm] Work paused."
+              "[Pomm] Work resumed."
+              "[Pomm] Work is in overtime. Press n in M-x pomm to start a break."
+              "[Pomm] Short break started."
+              "[Pomm] Short break is in overtime. Press n in M-x pomm to resume work."
+              "[Pomm] Work resumed."
+              "[Pomm] Timer stopped.")))))
 
 (ert-deftest pomm-test-pause-and-restart ()
   (pomm-test--with-timer
